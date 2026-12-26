@@ -1,0 +1,63 @@
+// The archive of an office: documents with a title and a text. A search for one word finds its other forms, and each
+// result shows its place in the text and the reason.
+import std.io.stdio.println;
+import std.slice.join;
+import arabic_search;
+
+def add_document(index: &mutable search_index, id: string, title: string, text: string): result bool, search_error {
+    let document: mutable search_document = new_document(id);
+    document.add("title", title);
+    document.add("text", text);
+    return (*index).add(&document);
+}
+
+def archive(): result search_index, search_error {
+    let index: mutable search_index = new_search_index();
+    // A word in the title counts three times.
+    index.add_field("title", 3.0, true)?;
+    index.add_field("text", 1.0, true)?;
+    index.language_mut().add_synonyms(&["ضريبة القيمة المضافة", "VAT"]);
+    add_document(&mutable index, "1", "فواتير شهر مايو", "أرسلت فواتيرهم إلى العملاء، ومجموعها ١٬٢٥٠٫٥٠ ريالا مع ضريبة القيمة المضافة.")?;
+    add_document(&mutable index, "2", "عقد إيجار المكتب", "وقع العميل العقد، ويدفع الإيجار في أول كل شهر.")?;
+    add_document(&mutable index, "3", "محضر اجتماع", "ناقش الموظفون الفاتورة رقم INV-001 وطلبوا نسخة من المستندات.")?;
+    return result.ok(index);
+}
+
+def name_of(reason: match_reason): string {
+    return match reason with
+    | match_reason.as_written -> "as written"
+    | match_reason.normalized -> "normalized"
+    | match_reason.stem -> "by the stem"
+    | match_reason.root -> "by the root"
+    | match_reason.synonym -> "a synonym"
+    | match_reason.prefix -> "the beginning of a word"
+    | match_reason.wildcard -> "a pattern"
+    | match_reason.misspelled -> "misspelled";
+}
+
+def show(index: &search_index, query: string): unit {
+    println(concat(&"Search: ", &query));
+    for hit in (*index).search(&query, &new_search_options()).hits() {
+        let reasons: mutable vector string = [];
+        for reason in hit.reasons() { append(reasons, name_of(reason)); }
+        let snippet: string = match hit.snippet() with | some(there) -> there.marked(&"[", &"]") | none -> "";
+        println(join(&["  ", hit.id(), ": ", snippet, " (", join(&reasons, &", "), ")"], &""));
+    }
+}
+
+def main(): int {
+    match archive() with
+    | ok(index) -> {
+        // A phrase, a field, a synonym, a number and a word that must not be there.
+        for query in ["فاتورة", "\"عقد إيجار\"", "title:فاتورة", "VAT", "1250.5", "عميل -عقد"] { show(&index, query); }
+        match index.correct(&"فتورة مستنادت") with
+        | some(corrected) -> { println(concat(&"Did you mean: ", &corrected)); }
+        | none -> { };
+        println(concat(&"Completions: ", &join(&index.complete(&"مس", 5), &", ")));
+        return 0;
+    }
+    | err(error) -> {
+        println(error.message(search_message_language.english()));
+        return 1;
+    };
+}

@@ -1,0 +1,23 @@
+// The readings of a word in their order: what stands before it, its stem, what follows, its pattern and its root.
+import std.io.stdio.println;
+import std.slice.join;
+import arabic_search;
+
+def main(): int {
+    let analyzer: mutable word_analyzer = new_word_analyzer();
+    // A word whose singular the pattern does not tell.
+    analyzer.add_exception(&"نقاط", &"نقطة", &"نقط");
+    for word in ["وسيكتبونها", "فواتيرهم", "عملاؤنا", "للمستندات", "ونقاطها"] {
+        println(word.clone());
+        let readings: vector word_analysis = analyzer.analyze(&word);
+        for i in 0..length(readings) {
+            if (i < 2) {
+                let reading: word_analysis = readings[i].clone();
+                println(join(
+                    &["  ", reading.prefix(), "+", reading.stem(), "+", reading.suffix(), "  pattern: ", reading.pattern(), "  root: ", reading.root()], &""
+                ));
+            };
+        }
+    }
+    return 0;
+}
