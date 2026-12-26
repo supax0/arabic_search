@@ -1,0 +1,102 @@
+// Synonyms, stop words and exceptions. What is expected follows the rules of the package.
+import std.panicking;
+import std.slice;
+import std.string.number;
+import arabic_search;
+
+def succeeds<t>(outcome: result t, search_error): bool { return match outcome with | ok(_) -> true | err(_) -> false; }
+
+def index_of(texts: vector string): search_index {
+    let index: mutable search_index = new_search_index();
+    assert(succeeds(index.add_field("text", 1.0, true)));
+    for i in 0..length(texts) {
+        let document: mutable search_document = new_document(int_to_text(i));
+        document.add("text", texts[i].clone());
+        assert(succeeds(index.add(&document)));
+    }
+    return index;
+}
+
+def found(index: &search_index, text: string): vector string {
+    let options: mutable search_options = new_search_options();
+    options.set_tolerance(spelling_tolerance.none());
+    let outcome: mutable vector string = (*index).search(&text, &options).ids();
+    sort_texts(&mutable outcome);
+    return outcome;
+}
+
+@@test
+def synonyms_of_words(): unit {
+    let index: mutable search_index = index_of(["سيارات الشركة", "مركبة جديدة", "مستودع"]);
+    assert(found(&index, "مركبة") == ["1"]);
+    index.language_mut().add_synonyms(&["سيارة", "مركبة"]);
+    assert(found(&index, "مركبة") == ["0", "1"]);
+    assert(found(&index, "المركبات") == ["0", "1"]);
+    assert(found(&index, "سيارة") == ["0", "1"]);
+    // The word itself goes before its synonym, and the reason is told.
+    let results: search_results = index.search(&"مركبة", &new_search_options());
+    assert(results.ids() == ["1", "0"]);
+    assert(results.hits()[1].reasons() == [match_reason.synonym()]);
+    index.language_mut().clear_synonyms();
+    assert(found(&index, "مركبة") == ["1"]);
+}
+
+@@test
+def synonym_of_several_words(): unit {
+    let index: mutable search_index = index_of([
+        "تحسب ضريبة القيمة المضافة", "VAT 15%", "المضافة إلى ضريبة القيمة", "ضريبة الدخل"
+    ]);
+    index.language_mut().add_synonyms(&["ضريبة القيمة المضافة", "VAT"]);
+    // The abbreviation finds the phrase, its words one after another.
+    assert(found(&index, "vat") == ["0", "1"]);
+    // And the phrase without quotes finds the abbreviation, and its words wherever they stand.
+    assert(found(&index, "ضريبة القيمة المضافة") == ["0", "1", "2"]);
+    assert(found(&index, «"ضريبة القيمة المضافة"») == ["0", "1"]);
+    assert(found(&index, "ضريبة القيمة المضافة 15") == ["1"]);
+}
+
+@@test
+def stop_words_of_a_query(): unit {
+    let index: mutable search_index = index_of(["تقرير المبيعات", "تقرير عن المبيعات", "عقد"]);
+    assert(found(&index, "تقرير عن المبيعات") == ["0", "1"]);
+    // Insisted on, by itself, or in a phrase.
+    assert(found(&index, "تقرير +عن المبيعات") == ["1"]);
+    assert(found(&index, "عن") == ["1"]);
+    assert(found(&index, «"تقرير عن المبيعات"») == ["1"]);
+    let options: mutable search_options = new_search_options();
+    options.ignore_stop_words(false);
+    assert(index.search(&"تقرير عن المبيعات", &options).ids() == ["1"]);
+    // The list is changed while the index is full.
+    assert(index.language_mut().remove_stop_word(&"عن"));
+    assert(found(&index, "تقرير عن المبيعات") == ["1"]);
+    index.language_mut().add_stop_word(&"تقرير");
+    assert(found(&index, "تقرير عقد") == ["2"]);
+}
+
+@@test
+def the_list_of_stop_words(): unit {
+    let language: mutable search_language = new_search_language();
+    assert(language.is_stop_word(&"على") && language.is_stop_word(&"إلى"));
+    // In the search form, so hamzas and the two yehs make no difference.
+    assert(language.is_stop_word(&"الى") && !language.is_stop_word(&"عقد"));
+    assert(!language.remove_stop_word(&"عقد"));
+    language.clear_stop_words();
+    assert(length(language.stop_words()) == 0);
+    language.add_stop_word(&"السَّيد");
+    language.add_stop_word(&"السيد");
+    assert(language.stop_words() == ["السيد"]);
+}
+
+@@test
+def exceptions_of_the_program(): unit {
+    // نقاط is the plural of نقطة, and its pattern does not say that it is one.
+    let index: mutable search_index = index_of(["نقاط", "ونقاطها", "عقد"]);
+    assert(length(found(&index, "نقطة")) == 0);
+    let language: mutable search_language = index.language().clone();
+    language.add_exception(&"نقاط", &"نقطة", &"نقط");
+    // The words of the index are analysed again and the documents are not read again.
+    index.set_language(language);
+    assert(found(&index, "نقطة") == ["0", "1"]);
+    assert(found(&index, "نقاط") == ["0", "1"]);
+    assert(index.language().analyzer().stem_of(&"ونقاطها") == "نقط");
+}

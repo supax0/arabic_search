@@ -1,0 +1,79 @@
+// The form a search compares words in, and how a text is cut into words. The answers of Lucene are from
+// TestArabicNormalizationFilter; its license is in NOTICE.
+import std.panicking;
+import std.panic.location;
+import arabic_search;
+
+@@track_caller
+def form_is(text: string, form: string, _place: source_location): unit { assert(search_form(&text) == form); }
+
+@@track_caller
+def words_are(text: string, words: vector string, _place: source_location): unit { assert(search_words(&text) == words); }
+
+@@test
+def answers_of_the_normalizer_of_lucene(): unit {
+    form_is("آجن", "اجن");
+    form_is("أحمد", "احمد");
+    form_is("إعاذ", "اعاذ");
+    form_is("بنى", "بني");
+    form_is("فاطمة", "فاطمه");
+    form_is("روبرـــــت", "روبرت");
+    form_is("مَبنا", "مبنا");
+    form_is("علِي", "علي");
+    form_is("بُوات", "بوات");
+    form_is("ولداً", "ولدا");
+    form_is("ولدٍ", "ولد");
+    form_is("ولدٌ", "ولد");
+    form_is("نلْسون", "نلسون");
+    form_is("هتميّ", "هتمي");
+}
+
+@@test
+def forms_of_letters(): unit {
+    // A hamza on a seat, and one written as a mark of its own after the letter.
+    form_is("مسؤول", "مسوول");
+    form_is("شؤون", "شوون");
+    form_is("أٔ", "ا");
+    // Lam and alef in one character, and letters written by their shape in the line.
+    form_is("ﻻ", "لا");
+    form_is("ﺏﻴﺖ", "بيت");
+    // The yeh and the kaf of a Persian keyboard.
+    form_is("کریم", "كريم");
+    form_is("Café", "cafe");
+    form_is("PDF", "pdf");
+}
+
+@@test
+def numbers(): unit {
+    form_is("١٠٢٤", "1024");
+    // One number in several writings.
+    form_is("١٬٢٥٠٫٥٠", "1250.5");
+    form_is("1,250.50", "1250.5");
+    form_is("1250.5", "1250.5");
+    form_is("3,000", "3000");
+    form_is("0.0", "0");
+    // One digit follows the comma, so it is that of a fraction.
+    form_is("12,5", "12.5");
+    // A date is no number.
+    form_is("01.10.2026", "01.10.2026");
+    // Zeros before a number belong to it.
+    form_is("007", "007");
+}
+
+@@test
+def where_words_end(): unit {
+    words_are("", []);
+    words_are(" ،؛! ", []);
+    words_are("العقد،والفاتورة", ["العقد", "والفاتوره"]);
+    words_are("INV-001", ["inv", "001"]);
+    words_are("٢٠٢٦/٠٥/٠١", ["2026", "05", "01"]);
+    words_are("contract.pdf", ["contract", "pdf"]);
+    words_are("1,250.50 ريال", ["1250.5", "ريال"]);
+    words_are("don't", ["don't"]);
+    words_are("العَقْد الأوّل", ["العقد", "الاول"]);
+}
+
+@@test
+def mixed_text(): unit {
+    words_are("فاتورة رقم A4 من شركة ACME (٣ نسخ)", ["فاتوره", "رقم", "a4", "من", "شركه", "acme", "3", "نسخ"]);
+}

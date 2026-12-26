@@ -1,0 +1,147 @@
+// Saving and loading an index, and refusing a damaged file. What is expected follows the rules of the package.
+import std.panicking;
+import std.panic.location;
+import std.slice.join;
+import std.vec;
+import std.fs.mutation;
+import arabic_search;
+import checksum;
+
+def succeeds<t>(outcome: result t, search_error): bool { return match outcome with | ok(_) -> true | err(_) -> false; }
+
+// It has some of everything that is saved: a field whose text is not kept, a deleted document, an exception, a synonym
+// and a stop word.
+def sample(): search_index {
+    let language: mutable search_language = new_search_language();
+    language.clear_stop_words();
+    language.add_stop_word(&"عن");
+    language.add_exception(&"نقاط", &"نقطة", &"نقط");
+    language.add_synonyms(&["سيارة", "مركبة"]);
+    let index: mutable search_index = new_search_index_with_language(language);
+    assert(succeeds(index.add_field("title", 2.5, true)));
+    assert(succeeds(index.add_field("body", 1.0, false)));
+    for (id, text) in [("1", "فواتير العملاء"), ("2", "محذوف"), ("3", "سيارات ونقاط")] {
+        let document: mutable search_document = new_document(id);
+        document.add("title", text.clone());
+        document.add("body", concat(&text, &" INV-001"));
+        assert(succeeds(index.add(&document)));
+    }
+    assert(index.remove(&"2"));
+    return index;
+}
+
+def found(index: &search_index, text: string): vector string { return (*index).search(&text, &new_search_options()).ids(); }
+
+@@track_caller
+def like_the_sample(loaded: &search_index, _place: source_location): unit {
+    assert((*loaded).document_count() == 2);
+    assert(found(loaded, "فاتورة") == ["1"]);
+    assert(found(loaded, "مركبة") == ["3"]);
+    assert(found(loaded, "نقطة") == ["3"]);
+    assert(length(found(loaded, "محذوف")) == 0);
+    assert((*loaded).search(&"body:\"INV-001\"", &new_search_options()).total() == 2);
+    assert((*loaded).language().stop_words() == ["عن"]);
+    assert((*loaded).search(&"فاتورة", &new_search_options()).hits()[0].score() == sample().search(&"فاتورة", &new_search_options()).hits()[0].score());
+}
+
+@@test
+def it_comes_back_as_it_was(): unit {
+    let bytes: vector u8 = sample().to_bytes();
+    match search_index_from_bytes(&bytes) with
+    | ok(read) -> {
+        like_the_sample(&read);
+        assert(read.to_bytes() == bytes);
+        // And it works like any other after it is loaded.
+        let loaded: mutable search_index = read;
+        let document: mutable search_document = new_document("4");
+        document.add("title", "الفاتورة");
+        assert(succeeds(loaded.add(&document)));
+        loaded.compact();
+        assert(length(found(&loaded, "فاتورة")) == 2);
+        assert(loaded.remove(&"1"));
+        assert(found(&loaded, "فاتورة") == ["4"]);
+    }
+    | err(_) -> { assert(false); };
+    assert(succeeds(search_index_from_bytes(&new_search_index().to_bytes())));
+}
+
+def fails_with<t>(outcome: result t, search_error, kind: search_error_kind): bool {
+    return match outcome with | ok(_) -> false | err(error) -> error.kind() == kind;
+}
+
+@@test
+def in_a_file(): unit {
+    let path: string = "arabic_search_en.index";
+    assert(succeeds(sample().save(&path)));
+    // Saving over a file that is there.
+    assert(succeeds(sample().save(&path)));
+    match load_search_index(&path) with | ok(loaded) -> { like_the_sample(&loaded); } | err(_) -> { assert(false); };
+    assert(match remove_file(&path) with | ok(_) -> true | err(_) -> false);
+    assert(fails_with(load_search_index(&path), search_error_kind.file_missing()));
+    assert(fails_with(sample().save(&"no-such-folder/x.index"), search_error_kind.file_unwritable()));
+}
+
+@@test
+def every_byte_is_guarded(): unit {
+    let bytes: vector u8 = sample().to_bytes();
+    for i in 0..length(bytes) {
+        let damaged: mutable vector u8 = bytes.clone();
+        damaged[i] := damaged[i] ^ 0xFF;
+        let kind: search_error_kind = if (i < 8) {
+            search_error_kind.not_an_index()
+        } else if (i < 12) {
+            search_error_kind.unsupported_version()
+        } else {
+            search_error_kind.damaged()
+        };
+        assert(fails_with(search_index_from_bytes(&damaged), kind));
+    }
+}
+
+@@test
+def a_file_cut_short(): unit {
+    let bytes: vector u8 = sample().to_bytes();
+    for i in 0..length(bytes) {
+        let cut: mutable vector u8 = bytes.clone();
+        truncate(cut, i as uint);
+        assert(!succeeds(search_index_from_bytes(&cut)));
+    }
+    assert(fails_with(search_index_from_bytes(&[]), search_error_kind.not_an_index()));
+}
+
+@@test
+def another_version(): unit {
+    let bytes: mutable vector u8 = sample().to_bytes();
+    bytes[8] := 2;
+    assert(fails_with(search_index_from_bytes(&bytes), search_error_kind.unsupported_version()));
+}
+
+// With the right sum for what it holds.
+def sealed(bytes: vector u8): vector u8 {
+    let outcome: mutable vector u8 = bytes;
+    truncate(outcome, (length(outcome) - 4) as uint);
+    let sum: u32 = crc32(&outcome);
+    write_u32_le(&mutable outcome, sum);
+    return outcome;
+}
+
+@@test
+def a_file_made_to_deceive(): unit {
+    // Those of these files that are taken can be searched and changed without a crash.
+    let bytes: vector u8 = sample().to_bytes();
+    for i in 12..length(bytes) - 4 {
+        for value in [0x00, 0x7F, 0x80, 0xFF] {
+            let forged: mutable vector u8 = bytes.clone();
+            forged[i] := value as u8;
+            match search_index_from_bytes(&sealed(forged)) with
+            | ok(read) -> {
+                let loaded: mutable search_index = read;
+                for text in ["فاتورة", "\"INV-001\"", "ف*", "فتورة~"] { found(&loaded, text); }
+                loaded.complete(&"ف", 3);
+                loaded.remove(&"1");
+                loaded.compact();
+            }
+            | err(error) -> { assert(error.kind() == search_error_kind.damaged()); };
+        }
+    }
+}

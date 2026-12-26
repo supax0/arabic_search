@@ -1,0 +1,29 @@
+// The package's error as the standard error type. What is expected is the package's own: a domain, a kind and two
+// texts.
+import std.panicking;
+import std.error.failure;
+import arabic_search;
+import arabic_search.failure;
+
+@@test
+def an_error_as_the_standard_type(): unit {
+    match new_search_index().run_query(&word_query(&"عقد").in_field(&"notes"), &new_search_options()) with
+    | ok(_) -> { assert(false); }
+    | err(error) -> {
+        let converted: Error = error_from_search_error(&error);
+        assert(error_is(&converted, &"arabic_search", &"حقل_مجهول"));
+        assert(error_message(&converted) == "ليس في الفهرس حقل بهذا الاسم: notes");
+        assert(error.message(search_message_language.english()) == "the index has no field of this name: notes");
+        assert(error.detail() == "notes");
+    };
+}
+
+@@test
+def a_message_without_detail(): unit {
+    match search_index_from_bytes(&[]) with
+    | ok(_) -> { assert(false); }
+    | err(error) -> {
+        assert(error.message(search_message_language.arabic()) == "ليس هذا ملف فهرس");
+        assert(error.message(search_message_language.english()) == "this is not the file of an index");
+    };
+}

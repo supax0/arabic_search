@@ -1,0 +1,157 @@
+// The analysis of words. The answers of Lucene are from TestArabicStemFilter and TestArabicAnalyzer, those of NLTK from
+// test_stem, those of stem and root from the golden corpus of Lakhdar Benzahia; the licenses are in NOTICE. The others
+// follow the rules of Arabic morphology, and each names its rule.
+import std.panicking;
+import std.panic.location;
+import arabic_search;
+
+@@track_caller
+def stems_to(words: vector string, stem: string, _place: source_location): unit {
+    let analyzer: word_analyzer = new_word_analyzer();
+    for word in &words { assert(search_form(&analyzer.stem_of(word)) == stem); }
+}
+
+@@track_caller
+def reads_as(word: string, stem: string, root: string, _place: source_location): unit {
+    let analyzer: word_analyzer = new_word_analyzer();
+    assert(search_form(&analyzer.stem_of(&word)) == stem);
+    assert(analyzer.root_of(&word) == root);
+}
+
+@@track_caller
+def roots_are(words: vector string, root: string, _place: source_location): unit {
+    let analyzer: word_analyzer = new_word_analyzer();
+    for word in &words { assert(analyzer.root_of(word) == root); }
+}
+
+@@test
+def answers_of_the_light_stemmer_of_lucene(): unit {
+    stems_to(["الحسن", "والحسن", "بالحسن", "كالحسن", "فالحسن", "وحسن"], "حسن");
+    stems_to(["للاخر"], "اخر");
+    stems_to(["زوجها"], "زوج");
+    stems_to(["ساهدان", "ساهدات", "ساهدون", "ساهدين", "ساهديه", "ساهدية", "ساهده", "ساهدة", "ساهدي", "وساهدون"], "ساهد");
+    // Too short to lose its article.
+    stems_to(["الو"], "الو");
+    stems_to(["كبير", "كبيرة"], "كبير");
+    stems_to(["مشروب", "مشروبات"], "مشروب");
+    stems_to(["كتاب", "الكتاب"], "كتاب");
+}
+
+@@test
+def answers_of_the_stemmer_of_nltk(): unit {
+    stems_to(["الْعَرَبِــــــيَّة", "العربية"], "عرب");
+    stems_to(["فقالوا"], "قال");
+    stems_to(["الطالبات", "فالطالبات", "والطالبات", "الطالبون"], "طالب");
+    stems_to(["الكلمات"], "كلم");
+}
+
+@@test
+def answers_of_the_golden_corpus(): unit {
+    reads_as("باختصاراتكم", "اختصار", "خصر");
+    reads_as("فالمدرسات", "مدرس", "درس");
+    reads_as("ودروسهن", "دروس", "درس");
+    reads_as("بإسلامكم", "اسلام", "سلم");
+    reads_as("فالطلاب", "طلاب", "طلب");
+    reads_as("قتالكم", "قتال", "قتل");
+    reads_as("استنتاجاهما", "استنتاج", "نتج");
+}
+
+@@test
+def the_parts_of_a_word(): unit {
+    let analyzer: word_analyzer = new_word_analyzer();
+    let first: word_analysis = analyzer.analyze(&"وسيكتبونها")[0].clone();
+    // و and س are particles, the ي is that of the imperfect and in the pattern, ون is the subject and ها the object.
+    assert(first.prefix() == "وس");
+    assert(first.stem() == "كتب");
+    assert(first.suffix() == "ونها");
+    assert(first.pattern() == "يفعل");
+    assert(first.root() == "كتب");
+    assert(first.kind() == word_kind.imperfect_verb());
+    let second: word_analysis = analyzer.analyze(&"للمستندات")[0].clone();
+    assert(second.prefix() == "لل");
+    assert(second.stem() == "مستند");
+    assert(second.suffix() == "ات");
+    // The passive participle of استند, whose root is سند.
+    assert(second.pattern() == "مفتعل");
+    assert(second.root() == "سند");
+    assert(second.kind() == word_kind.noun());
+}
+
+@@test
+def letters_that_only_look_like_affixes(): unit {
+    // The و of والد is of its root, that of والكتاب means and.
+    reads_as("والد", "والد", "ولد");
+    stems_to(["والكتاب"], "كتاب");
+    let analyzer: word_analyzer = new_word_analyzer();
+    let readings: vector word_analysis = analyzer.analyze(&"وصول");
+    // Arrival, of وصل, comes before and-صول, which is kept after it.
+    assert(readings[0].prefix() == "" && readings[0].root() == "وصل");
+    let found: mutable bool = false;
+    for reading in &readings {
+        if ((*reading).prefix() == "و" && (*reading).root() == "صول") { found := true; };
+        assert((*reading).cost() >= readings[0].cost());
+    }
+    assert(found);
+}
+
+@@test
+def roots_with_weak_and_doubled_letters_and_hamzas(): unit {
+    // The alef of قال stands for a و, and مبيع is of بيع.
+    roots_are(["قال", "فقالوا"], "قول");
+    roots_are(["مبيعات"], "بيع");
+    // The first و of a root turns to ي in ميزان.
+    roots_are(["ميزان", "موازين"], "وزن");
+    roots_are(["دعوة"], "دعو");
+    roots_are(["قضايا"], "قضي");
+    roots_are(["مدة"], "مدد");
+    roots_are(["مؤسسة"], "أسس");
+    roots_are(["مسؤول"], "سأل");
+    roots_are(["مأخوذ"], "أخذ");
+}
+
+@@test
+def roots_of_four_letters(): unit {
+    roots_are(["دحرج", "تدحرج", "يتدحرج", "متدحرج"], "دحرج");
+    roots_are(["زلزال"], "زلزل");
+    roots_are(["ترجمة", "مترجم", "مترجمون", "يترجم"], "ترجم");
+}
+
+@@track_caller
+def has_singular(word: string, singular: string, _place: source_location): unit {
+    let first: word_analysis = new_word_analyzer().analyze(&word)[0].clone();
+    assert(first.is_broken_plural());
+    let found: mutable bool = false;
+    for given in first.singulars() { if (given == singular) { found := true; }; }
+    assert(found);
+}
+
+@@test
+def broken_plurals(): unit {
+    // فواعيل is the plural of فاعول, تفاعيل of تفعيل, فعلاء of فعيل, أفعال of فعل and فواعل of فاعل.
+    has_singular("فواتير", "فاتور");
+    has_singular("تقارير", "تقرير");
+    has_singular("عملاء", "عميل");
+    has_singular("أثواب", "ثوب");
+    has_singular("رواتب", "راتب");
+}
+
+@@test
+def what_patterns_cannot_tell(): unit {
+    // فعال is the pattern of singulars and of plurals, كتاب and نقاط: the pattern does not say which.
+    let analyzer: word_analyzer = new_word_analyzer();
+    assert(!analyzer.analyze(&"كتاب")[0].is_broken_plural());
+    assert(!analyzer.analyze(&"نقاط")[0].is_broken_plural());
+    // The usual ones are among the exceptions.
+    reads_as("كتب", "كتاب", "كتب");
+    reads_as("رجال", "رجل", "رجل");
+    assert(analyzer.analyze(&"رجال")[0].is_exception());
+    assert(!analyzer.analyze(&"فواتير")[0].is_exception());
+}
+
+@@test
+def what_is_not_arabic(): unit {
+    let analyzer: word_analyzer = new_word_analyzer();
+    for word in ["Printer", "1024", "", "و"] { assert(length(analyzer.analyze(&word)) == 0); }
+    assert(analyzer.stem_of(&"Printer") == "printer");
+    assert(analyzer.root_of(&"Printer") == "");
+}

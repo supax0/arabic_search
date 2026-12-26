@@ -1,0 +1,114 @@
+// Phrases and words near each other. The cases and scores are those of the tests of tantivy (src/query/phrase_query),
+// and phrases with a repeated word those of TestSloppyPhraseQuery of Lucene; the licenses are in NOTICE.
+import std.panicking;
+import std.panic.location;
+import std.slice;
+import std.string.number;
+import arabic_search;
+
+def succeeds<t>(outcome: result t, search_error): bool { return match outcome with | ok(_) -> true | err(_) -> false; }
+
+def index_of(texts: vector string): search_index {
+    let index: mutable search_index = new_search_index();
+    assert(succeeds(index.add_field("text", 1.0, true)));
+    for i in 0..length(texts) {
+        let document: mutable search_document = new_document(int_to_text(i));
+        document.add("text", texts[i].clone());
+        assert(succeeds(index.add(&document)));
+    }
+    return index;
+}
+
+// Only the words as they are written.
+def found_with_slop(index: &search_index, phrase: string, slop: int): search_results {
+    let options: mutable search_options = new_search_options();
+    options.set_level(match_level.as_written());
+    options.set_page(0, 100);
+    return match (*index).run_query(&phrase_query(&phrase).with_slop(slop), &options) with
+    | ok(results) -> results
+    | err(_) -> { panic("run_query"); };
+}
+
+@@track_caller
+def found(texts: vector string, phrase: string, slop: int, expected: vector string, _place: source_location): unit {
+    let outcome: mutable vector string = found_with_slop(&index_of(texts), phrase, slop).ids();
+    sort_texts(&mutable outcome);
+    assert(outcome == expected);
+}
+
+@@test
+def phrases_of_tantivy(): unit {
+    let texts: vector string = ["b b b d c g c", "a b b d c g c", "a b a b c", "c a b a d ga a", "a b c"];
+    found(texts.clone(), "a b", 0, ["1", "2", "3", "4"]);
+    found(texts.clone(), "a b c", 0, ["2", "4"]);
+    found(texts.clone(), "b b", 0, ["0", "1"]);
+    found(texts.clone(), "g ewrwer", 0, []);
+    found(texts.clone(), "g a", 0, []);
+    found(["b", "a b", "b a"], "a b", 0, ["1"]);
+    found(["b", "a b", "b a"], "b a", 0, ["2"]);
+}
+
+@@track_caller
+def near(score: f64, expected: f64, _place: source_location): unit {
+    assert(score - expected < 0.000001 && expected - score < 0.000001);
+}
+
+@@test
+def scores_of_phrases(): unit {
+    let results: search_results = found_with_slop(&index_of(["a b c", "a b c a b"]), "a b", 0);
+    assert(results.ids() == ["1", "0"]);
+    near(results.hits()[0].score(), 0.46844664);
+    near(results.hits()[1].score(), 0.40618482);
+}
+
+@@test
+def slop_of_tantivy(): unit {
+    found(["asdf asdf Captain Subject Wendy"], "Captain Wendy", 0, []);
+    found(["asdf asdf Captain Subject Wendy"], "Captain Wendy", 1, ["0"]);
+    found(["a x b x c"], "a b c", 1, []);
+    found(["a x b x c"], "a b c", 2, ["0"]);
+    found(["a x b c"], "a b c", 1, ["0"]);
+    // To change the places of two words takes two moves.
+    found(["a b"], "b a", 1, []);
+    found(["a b"], "b a", 2, ["0"]);
+    found(["a b e c", "a e e e c", "a e e e e c"], "a c", 3, ["0", "1"]);
+}
+
+@@test
+def repeated_words_of_lucene(): unit {
+    found(["A A X A X B A X B B A A X B A A"], "X A A", 0, []);
+    for slop in 1..10 { found(["A A X A X B A X B B A A X B A A"], "X A A", slop, ["0"]); }
+    // Each word of the phrase takes a place of its own, so six is the least that brings them together.
+    found(["X A 1 2 3 A 4 5 6 A Y"], "A A A", 5, []);
+    found(["X A 1 2 3 A 4 5 6 A Y"], "A A A", 6, ["0"]);
+    for slop in 0..10 {
+        found(["X A A A Y"], "A A A", slop, ["0"]);
+        found(["H H H H"], "H H H H", slop, ["0"]);
+    }
+}
+
+@@track_caller
+def matches(text: string, query: string, expected: bool, _place: source_location): unit {
+    assert((index_of([text]).search(&query, &new_search_options()).total() == 1) == expected);
+}
+
+@@test
+def arabic_phrases(): unit {
+    // By stem: with the article or without it.
+    matches("نسخة من عقد الإيجار الجديد", «"عقد إيجار"», true);
+    matches("إيجار بلا عقد", «"عقد إيجار"», false);
+    // A stop word belongs to the phrase.
+    matches("العقد مع الشركة", «"العقد مع الشركة"», true);
+    matches("العقد على الشركة", «"العقد مع الشركة"», false);
+    matches("ضريبة على القيمة", «"ضريبة القيمة"», false);
+    matches("ضريبة على القيمة", «"ضريبة القيمة"~1», true);
+    // One word with a separator is a phrase.
+    matches("الفاتورة INV-001", "INV-001", true);
+    matches("الفاتورة 001-INV", "INV-001", false);
+}
+
+@@test
+def near_before_far(): unit {
+    let results: search_results = found_with_slop(&index_of(["a x x b", "a x b x", "a b x x"]), "a b", 5);
+    assert(results.ids() == ["2", "1", "0"]);
+}

@@ -1,0 +1,231 @@
+// The index: adding, replacing, deleting, fields, ranking and the levels of matching. The scores are worked out from
+// the BM25 formula of tantivy; what comes from its tests is in phrases.
+import std.panicking;
+import std.panic.location;
+import std.slice;
+import std.slice.join;
+import std.string.number;
+import arabic_search;
+
+def succeeds<t>(outcome: result t, search_error): bool { return match outcome with | ok(_) -> true | err(_) -> false; }
+
+def kept(text: option string): string { return match text with | some(there) -> there | none -> "-"; }
+
+// The id of each text is its number.
+def index_of(texts: vector string): search_index {
+    let index: mutable search_index = new_search_index();
+    assert(succeeds(index.add_field("text", 1.0, true)));
+    for i in 0..length(texts) {
+        let document: mutable search_document = new_document(int_to_text(i));
+        document.add("text", texts[i].clone());
+        assert(succeeds(index.add(&document)));
+    }
+    return index;
+}
+
+def found(index: &search_index, text: string, level: match_level): vector string {
+    let options: mutable search_options = new_search_options();
+    options.set_level(level);
+    options.set_tolerance(spelling_tolerance.none());
+    options.set_page(0, 1000);
+    let outcome: mutable vector string = (*index).search(&text, &options).ids();
+    sort_texts(&mutable outcome);
+    return outcome;
+}
+
+// Each of the words finds the documents of all the others.
+@@track_caller
+def forms_meet(words: vector string, level: match_level, _place: source_location): unit {
+    let index: search_index = index_of(words.clone());
+    for word in &words { assert(length(found(&index, (*word).clone(), level)) == length(words)); }
+}
+
+@@test
+def forms_of_one_word(): unit {
+    let level: match_level = match_level.stem();
+    // A plural of the pattern فواعيل, with pronouns and prepositions.
+    forms_meet(["فاتورة", "فواتير", "فواتيرهم", "والفواتير", "بفواتيرنا"], level);
+    // Sound feminine plurals.
+    forms_meet(["مستند", "مستندات", "للمستندات", "والمستندات"], level);
+    forms_meet(["شركة", "شركات", "شركاتهم"], level);
+    forms_meet(["إيصال", "إيصالات"], level);
+    // فعلاء of فعيل; its hamza takes a و before the pronoun.
+    forms_meet(["عميل", "عملاء", "عملاؤنا", "العملاء"], level);
+    // A plural the pattern does not tell, from the exceptions.
+    forms_meet(["كتاب", "كتب", "وكتبهم", "الكتاب"], level);
+    forms_meet(["برنامج", "برامج", "البرنامج"], level);
+    forms_meet(["عقد", "عقود", "العقود"], level);
+    forms_meet(["قسم", "أقسام"], level);
+    forms_meet(["سعر", "أسعار"], level);
+    forms_meet(["تقرير", "تقارير", "التقارير"], level);
+    forms_meet(["رسالة", "رسائل"], level);
+    forms_meet(["مبلغ", "مبالغ"], level);
+    forms_meet(["جدول", "جداول"], level);
+    // Sound masculine plurals, in both cases.
+    forms_meet(["موظف", "موظفين", "الموظفون"], level);
+    forms_meet(["دفع", "يدفع"], level);
+}
+
+@@test
+def levels_of_matching(): unit {
+    let index: search_index = index_of(["مكتبة", "مَكْتَبة", "المكتبات", "كتاب", "كاتب", "مكتبه"]);
+    assert(found(&index, "مكتبة", match_level.as_written()) == ["0"]);
+    assert(found(&index, "مكتبة", match_level.normalized()) == ["0", "1", "5"]);
+    assert(found(&index, "مكتبة", match_level.stem()) == ["0", "1", "2", "5"]);
+    assert(found(&index, "مكتبة", match_level.root()) == ["0", "1", "2", "3", "4", "5"]);
+    // عميل, معاملات and عمال are of one root and have different stems.
+    forms_meet(["عميل", "معاملات", "عمل", "عمال"], match_level.root());
+    let second: search_index = index_of(["عميل", "معاملات", "عمل"]);
+    assert(found(&second, "عمل", match_level.stem()) == ["2"]);
+}
+
+@@test
+def add_replace_and_remove(): unit {
+    let index: mutable search_index = index_of(["عقد إيجار", "عقد بيع"]);
+    assert(index.document_count() == 2);
+    let document: mutable search_document = new_document("1");
+    document.add("text", "محضر اجتماع");
+    // A field given twice has two lines.
+    document.add("text", "الموقع: جدة");
+    match index.add(&document) with | ok(added) -> { assert(added); } | err(_) -> { assert(false); };
+    assert(index.document_count() == 2);
+    assert(found(&index, "عقد", match_level.stem()) == ["0"]);
+    assert(found(&index, "اجتماع جدة", match_level.stem()) == ["1"]);
+    assert(kept(index.field_text(&"1", &"text")) == "محضر اجتماع\nالموقع: جدة");
+    assert(index.remove(&"0"));
+    assert(!index.remove(&"0"));
+    assert(!index.contains(&"0") && index.contains(&"1"));
+    assert(length(found(&index, "إيجار", match_level.stem())) == 0);
+    assert(kept(index.field_text(&"0", &"text")) == "-");
+    assert(index.remove(&"1"));
+    // A search in an empty index.
+    assert(length(found(&index, "*", match_level.stem())) == 0);
+}
+
+@@test
+def compaction(): unit {
+    let texts: mutable vector string = [];
+    for i in 0..100 { append(texts, concat(&"مستند رقم ", &int_to_text(i))); }
+    let index: mutable search_index = index_of(texts);
+    assert(index.word_count() == 102);
+    for i in 0..70 { assert(index.remove(&int_to_text(i))); }
+    // At the sixty-fourth deletion the index compacted itself, and six came after it.
+    assert(index.word_count() == 38);
+    let before: search_results = index.search(&"المستندات 80", &new_search_options());
+    index.compact();
+    assert(index.word_count() == 32);
+    assert(index.document_count() == 30);
+    let after: search_results = index.search(&"المستندات 80", &new_search_options());
+    assert(before.total() == 1 && after.ids() == ["80"]);
+    assert(before.hits()[0].score() == after.hits()[0].score());
+    assert(length(found(&index, "مستند", match_level.stem())) == 30);
+    assert(kept(index.field_text(&"99", &"text")) == "مستند رقم 99");
+    let document: mutable search_document = new_document("5");
+    document.add("text", "مستند عاد");
+    assert(succeeds(index.add(&document)));
+    assert(found(&index, "عاد", match_level.as_written()) == ["5"]);
+}
+
+@@test
+def fields_with_weights(): unit {
+    let index: mutable search_index = new_search_index();
+    assert(succeeds(index.add_field("title", 3.0, true)));
+    assert(succeeds(index.add_field("body", 1.0, false)));
+    for (id, title, text) in [("a", "مراسلات", "عقد"), ("b", "عقد إيجار", "نص")] {
+        let document: mutable search_document = new_document(id);
+        document.add("body", text);
+        document.add("title", title);
+        assert(succeeds(index.add(&document)));
+    }
+    assert(index.field_names() == ["title", "body"]);
+    // The word in the title weighs more.
+    assert(index.search(&"عقد", &new_search_options()).ids() == ["b", "a"]);
+    assert(index.search(&"body:عقد", &new_search_options()).ids() == ["a"]);
+    assert(index.search(&"title:(عقد | مراسلات)", &new_search_options()).total() == 2);
+    // A field whose text is not kept is searched and not given back.
+    assert(kept(index.field_text(&"a", &"body")) == "-");
+    assert(kept(index.field_text(&"a", &"title")) == "مراسلات");
+}
+
+def fails_with<t>(outcome: result t, search_error, kind: search_error_kind): bool {
+    return match outcome with | ok(_) -> false | err(error) -> error.kind() == kind;
+}
+
+@@test
+def errors_of_indexing(): unit {
+    let index: mutable search_index = index_of(["عقد"]);
+    assert(fails_with(index.add_field("text", 1.0, true), search_error_kind.duplicate_field()));
+    assert(fails_with(index.add_field("other", 0.0, true), search_error_kind.invalid_weight()));
+    assert(fails_with(index.add_field("other", -1.0, true), search_error_kind.invalid_weight()));
+    let document: mutable search_document = new_document("0");
+    document.add("text", "بيع");
+    document.add("notes", "ملاحظة");
+    assert(fails_with(index.add(&document), search_error_kind.unknown_field()));
+    // The document that was there is as it was.
+    assert(found(&index, "عقد", match_level.stem()) == ["0"]);
+    assert(fails_with(
+        index.run_query(&word_query(&"عقد").in_field(&"notes"), &new_search_options()), search_error_kind.unknown_field()
+    ));
+    for i in 1..64 { assert(succeeds(index.add_field(int_to_text(i), 1.0, false))); }
+    assert(fails_with(index.add_field("last", 1.0, true), search_error_kind.too_many_fields()));
+}
+
+@@track_caller
+def near(score: f64, expected: f64, _place: source_location): unit {
+    assert(score - expected < 0.000001 && expected - score < 0.000001);
+}
+
+@@test
+def scores_of_the_ranking(): unit {
+    // idf = ln(1 + 0.5 / 2.5); the lengths are 2 and 4 and their mean is 3.
+    let index: search_index = index_of(["a b", "a b c d"]);
+    let results: search_results = index.search(&"a", &new_search_options());
+    assert(results.ids() == ["0", "1"]);
+    near(results.hits()[0].score(), 0.21110917102457905);
+    near(results.hits()[1].score(), 0.16044296997868007);
+    // When the length does not count both are equal, and the first comes first.
+    let options: mutable search_options = new_search_options();
+    options.set_ranking(1.2, 0.0);
+    let after: search_results = index.search(&"a", &options);
+    assert(after.ids() == ["0", "1"] && after.hits()[0].score() == after.hits()[1].score());
+    // The weight of a part multiplies its score.
+    near(index.search(&"a^2", &new_search_options()).hits()[0].score(), 0.4222183420491581);
+    // What matches as written goes before what matches by its stem.
+    assert(index_of(["عقود", "عقد"]).search(&"عقد", &new_search_options()).ids() == ["1", "0"]);
+}
+
+@@test
+def pages_of_results(): unit {
+    let index: search_index = index_of(["عقد", "عقد", "عقد", "عقد", "بيع"]);
+    let options: mutable search_options = new_search_options();
+    options.set_page(1, 2);
+    let results: search_results = index.search(&"عقد", &options);
+    assert(results.total() == 4 && results.ids() == ["1", "2"]);
+    options.set_page(3, 10);
+    assert(index.search(&"عقد", &options).ids() == ["3"]);
+    options.set_page(4, 10);
+    assert(length(index.search(&"عقد", &options).ids()) == 0);
+    options.set_page(0, 0);
+    assert(index.search(&"عقد", &options).total() == 4);
+    options.set_page(-1, 1);
+    assert(index.search(&"عقد", &options).ids() == ["0"]);
+}
+
+@@test
+def and_or_not(): unit {
+    let index: search_index = index_of(["عقد إيجار مكتب", "عقد بيع سيارة", "محضر بيع", "تقرير"]);
+    let level: match_level = match_level.stem();
+    assert(found(&index, "عقد بيع", level) == ["1"]);
+    assert(found(&index, "عقد أو بيع", level) == ["0", "1", "2"]);
+    assert(found(&index, "بيع ليس عقد", level) == ["2"]);
+    assert(found(&index, "-عقد", level) == ["2", "3"]);
+    assert(found(&index, "NOT (عقد OR محضر)", level) == ["3"]);
+    assert(found(&index, "(إيجار | سيارة) عقد", level) == ["0", "1"]);
+    assert(found(&index, "*", level) == ["0", "1", "2", "3"]);
+    assert(length(found(&index, "", level)) == 0);
+    // What has two of the words goes before what has one.
+    let options: mutable search_options = new_search_options();
+    options.require_all_words(false);
+    assert(index.search(&"عقد بيع", &options).ids()[0] == "1");
+    assert(index.search(&"عقد بيع", &options).total() == 3);
+}

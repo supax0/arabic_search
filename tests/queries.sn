@@ -1,0 +1,168 @@
+// Reading what a user types. The operators are those of SimpleQueryParser of Lucene; what is expected follows the rules
+// of the package.
+import std.panicking;
+import std.panic.location;
+import std.slice.join;
+import std.string.number;
+import arabic_search;
+
+// The tree in one line: & for all, | for any, ! for none.
+def shape_of(query: &search_query): string {
+    let parts: mutable vector string = [];
+    for child in (*query).children() { append(parts, shape_of(&child)); }
+    let text: string = (*query).text();
+    let shape: string = match (*query).kind() with
+    | query_kind.word -> text
+    | query_kind.phrase -> concat3(&"'", &text, &"'")
+    | query_kind.prefix -> concat(&text, &"*")
+    | query_kind.wildcard -> concat3(&"/", &text, &"/")
+    | query_kind.all -> concat3(&"(", &join(&parts, &" & "), &")")
+    | query_kind.any -> concat3(&"(", &join(&parts, &" | "), &")")
+    | query_kind.none -> concat(&"!", &parts[0])
+    | query_kind.every_document -> "**";
+    let outcome: mutable string = shape;
+    let exact: bool = match (*query).level() with | some(level) -> level == match_level.as_written() | none -> false;
+    if (exact) { outcome := concat(&"=", &outcome); };
+    if ((*query).field() != "") { outcome := concat3(&(*query).field(), &":", &outcome); };
+    if ((*query).slop() > 0) { outcome := concat3(&outcome, &"~", &int_to_text((*query).slop())); };
+    return match (*query).mistakes() with
+    | some(count) -> concat3(&outcome, &"~", &int_to_text(count))
+    | none -> outcome;
+}
+
+@@track_caller
+def reads(text: string, shape: string, _place: source_location): unit {
+    assert(shape_of(&parse_query(&text, &["العنوان", "title"], true)) == shape);
+}
+
+@@track_caller
+def reads_any(text: string, shape: string, _place: source_location): unit {
+    assert(shape_of(&parse_query(&text, &[], false)) == shape);
+}
+
+@@test
+def words_and_operators(): unit {
+    reads("عقد", "عقد");
+    reads("  عقد   إيجار ", "(عقد & إيجار)");
+    reads("عقد AND إيجار", "(عقد & إيجار)");
+    reads("عقد و إيجار", "(عقد & إيجار)");
+    reads("عقد + إيجار", "(عقد & إيجار)");
+    reads("عقد OR إيجار", "(عقد | إيجار)");
+    reads("عقد أو إيجار", "(عقد | إيجار)");
+    reads("عقد|إيجار", "(عقد | إيجار)");
+    reads("عقد NOT ملغى", "(عقد & !ملغى)");
+    reads("عقد ليس ملغى", "(عقد & !ملغى)");
+    reads("عقد -ملغى", "(عقد & !ملغى)");
+    reads("عقد AND NOT ملغى", "(عقد & !ملغى)");
+    // AND binds closer than OR.
+    reads("عقد AND إيجار OR بيع", "((عقد & إيجار) | بيع)");
+    reads("عقد و (إيجار أو بيع)", "(عقد & (إيجار | بيع))");
+    // A و joined to a word is a part of it and no operator.
+    reads("عقد وإيجار", "(عقد & وإيجار)");
+    reads("and or not", "(and & or & not)");
+}
+
+@@test
+def phrases(): unit {
+    reads("\"عقد إيجار\"", "'عقد إيجار'");
+    reads("«عقد إيجار» جديد", "('عقد إيجار' & جديد)");
+    reads("\"عقد إيجار\"~3", "'عقد إيجار'~3");
+    reads("«عقد إيجار»~٣", "'عقد إيجار'~3");
+    reads("\"عقد إيجار\"~", "'عقد إيجار'~1");
+    reads("-\"عقد إيجار\"", "!'عقد إيجار'");
+    // A phrase that is not closed yet.
+    reads("\"عقد إيج", "'عقد إيج'");
+}
+
+@@test
+def fields_in_the_text(): unit {
+    reads("العنوان:عقد بيع", "(العنوان:عقد & بيع)");
+    reads("العنوان: عقد", "العنوان:عقد");
+    reads("TITLE:contract", "title:contract");
+    reads("title:(عقد | بيع)", "title:(عقد | بيع)");
+    reads("title:\"عقد بيع\"", "title:'عقد بيع'");
+    reads("-title:عقد", "!title:عقد");
+    // No name of a field.
+    reads("الموقع:جدة", "الموقع:جدة");
+    reads("title:title:عقد", "title:title:عقد");
+}
+
+@@test
+def wildcards(): unit {
+    reads("فات*", "فات*");
+    reads("ف*ة", "/ف*ة/");
+    reads("مست؟د", "/مست؟د/");
+    reads("*", "/*/");
+    // The mark that ends a question stands for no letter.
+    reads("أين الفاتورة؟", "(أين & الفاتورة)");
+    reads("INV-00*", "INV-00*");
+    // After the escape sign it is no wildcard.
+    reads("فات\\*", "فات ");
+    reads("\\-5", "-5");
+    reads("\\(عقد", "(عقد");
+}
+
+@@test
+def what_follows_a_word(): unit {
+    reads("فتورة~", "فتورة~1");
+    reads("المستندات~", "المستندات~2");
+    reads("المستندات~1 عقد", "(المستندات~1 & عقد)");
+    // No more than two mistakes.
+    reads("المستندات~9", "المستندات~2");
+    reads("=أحمد", "=أحمد");
+    reads("=\"أحمد علي\"", "='أحمد علي'");
+    // No number follows, so the sign is a part of the word.
+    reads("a^b", "a^b");
+}
+
+@@test
+def weights_in_the_text(): unit {
+    assert(parse_query(&"عقد^2.5", &[], true).weight() == 2.5);
+    assert(parse_query(&"عقد^٣", &[], true).weight() == 3.0);
+    assert(parse_query(&"\"عقد بيع\"~2^4", &[], true).weight() == 4.0);
+    assert(parse_query(&"(عقد | بيع)^0.5", &[], true).weight() == 0.5);
+    assert(parse_query(&"عقد", &[], true).weight() == 1.0);
+}
+
+@@test
+def when_any_word_is_enough(): unit {
+    reads_any("عقد بيع", "(عقد | بيع)");
+    // What has a plus must be there.
+    reads_any("عقد +بيع", "(عقد & بيع)");
+    // What has a minus is taken from all of it, first or last.
+    reads_any("عقد بيع -ملغى", "((عقد | بيع) & !ملغى)");
+    reads_any("-ملغى عقد", "(عقد & !ملغى)");
+    reads_any("عقد OR بيع AND سيارة", "(عقد | (بيع & سيارة))");
+}
+
+@@test
+def nothing_is_refused(): unit {
+    reads("", "()");
+    reads("AND OR | + -", "()");
+    reads("(عقد", "عقد");
+    reads(")عقد(", "عقد");
+    reads("()عقد", "عقد");
+    reads("عقد - بيع", "(عقد & بيع)");
+    reads("عقد AND", "عقد");
+    reads("OR عقد", "عقد");
+    reads("title:", "()");
+    reads("\\", "\\");
+    // Parentheses deeper than the limit do not fill the stack.
+    let parentheses: mutable vector string = [];
+    for _ in 0..1000 { append(parentheses, "("); }
+    append(parentheses, "عقد");
+    reads(join(&parentheses, &""), "عقد");
+}
+
+@@test
+def built_by_the_program(): unit {
+    let query: search_query = all_of([
+        any_of([word_query(&"عقد"), prefix_query(&"فات")]).in_field(&"title"),
+        phrase_query(&"ضريبة القيمة").with_slop(2),
+        none_of(wildcard_query(&"مس*د")),
+        every_document(),
+        word_query(&"أحمد").at_level(match_level.as_written()),
+        word_query(&"فتورة").with_mistakes(5)
+    ]);
+    assert(shape_of(&query) == "(title:(عقد | فات*) & 'ضريبة القيمة'~2 & !/مس*د/ & ** & =أحمد & فتورة~2)");
+}

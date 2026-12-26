@@ -1,0 +1,142 @@
+// Results: places in the original text in bytes, the reason of each match, and the snippet. Its length and the choice
+// of the heaviest piece follow tantivy (src/snippet); the values are worked out from the rules of the package.
+import std.panicking;
+import std.panic.location;
+import arabic_search;
+
+def succeeds<p>(outcome: result p, search_error): bool { return match outcome with | ok(_) -> true | err(_) -> false; }
+
+def index_of(title: string, text: string, stored: bool): search_index {
+    let index: mutable search_index = new_search_index();
+    assert(succeeds(index.add_field("title", 1.0, true)));
+    assert(succeeds(index.add_field("body", 1.0, stored)));
+    let document: mutable search_document = new_document("1");
+    document.add("title", title);
+    document.add("body", text);
+    assert(succeeds(index.add(&document)));
+    return index;
+}
+
+@@track_caller
+def first_hit(text: string, query: string, options: search_options, _place: source_location): search_hit {
+    return index_of("", text, true).search(&query, &options).hits()[0].clone();
+}
+
+@@track_caller
+def stands_at(place: &match_place, start: int, end: int, reason: match_reason, _place: source_location): unit {
+    assert((*place).start() == start);
+    assert((*place).end() == end);
+    assert((*place).reason() == reason);
+}
+
+@@test
+def places_in_the_original(): unit {
+    // The match is on a form without marks and with other digits, the place is that of the text as it is.
+    let hit: search_hit = first_hit("دفع العميل الفاتورةَ رقم ١٠٢٤.", "فواتير 1024", new_search_options());
+    let places: vector match_place = hit.places();
+    assert(length(places) == 2);
+    stands_at(&places[0], 20, 38, match_reason.stem());
+    assert(places[0].query_word() == "فواتير" && places[0].field() == "body");
+    stands_at(&places[1], 46, 54, match_reason.normalized());
+    assert(places[1].query_word() == "1024");
+    let options: mutable search_options = new_search_options();
+    options.report_places(false);
+    assert(length(first_hit("عقد", "عقد", options).places()) == 0);
+}
+
+@@test
+def reasons_of_a_match(): unit {
+    let options: mutable search_options = new_search_options();
+    options.set_level(match_level.root());
+    let hit: search_hit = first_hit("مكتبة مَكتبة المكتبات كتاب", "مكتبة", options.clone());
+    let places: vector match_place = hit.places();
+    assert(length(places) == 4);
+    stands_at(&places[0], 0, 10, match_reason.as_written());
+    stands_at(&places[1], 11, 23, match_reason.normalized());
+    stands_at(&places[2], 24, 40, match_reason.stem());
+    stands_at(&places[3], 41, 49, match_reason.root());
+    assert(length(hit.reasons()) == 4);
+    assert(first_hit("مستندات", "مست*", options.clone()).reasons() == [match_reason.prefix()]);
+    assert(first_hit("مستند", "مس*د", options.clone()).reasons() == [match_reason.wildcard()]);
+    assert(first_hit("فاتورة", "فتورة~1", new_search_options()).reasons() == [match_reason.misspelled()]);
+}
+
+@@track_caller
+def marks_as(hit: search_hit, text: string, _place: source_location): unit {
+    match hit.snippet() with | some(snippet) -> { assert(snippet.marked(&"[", &"]") == text); } | none -> { assert(false); };
+}
+
+def with_length(characters: int): search_options {
+    let options: mutable search_options = new_search_options();
+    options.require_all_words(false);
+    options.set_snippet_length(characters);
+    return options;
+}
+
+@@test
+def text_of_the_snippet(): unit {
+    marks_as(
+        first_hit("دفع العميل الفاتورةَ رقم ١٠٢٤.", "فواتير 1024", with_length(150)), "دفع العميل [الفاتورةَ] رقم [١٠٢٤]."
+    );
+    // Eleven characters: a third of what is left goes before the word and the rest after it.
+    let hit: search_hit = first_hit("aa bb cc dd ee ff gg hh", "ee", with_length(11));
+    match hit.snippet() with
+    | some(snippet) -> {
+        assert(snippet.text() == "dd ee ff gg" && snippet.start() == 9);
+        let (start, end): (int, int) = snippet.marks()[0];
+        assert(start == 3 && end == 5);
+        assert(snippet.field() == "body");
+    }
+    | none -> { assert(false); };
+    marks_as(hit, "…dd [ee] ff gg…");
+    // Without a matched word: the beginning of the text.
+    marks_as(first_hit("aa bb cc dd", "*", with_length(5)), "aa bb…");
+    assert(match first_hit("عقد", "عقد", with_length(0)).snippet() with | some(_) -> false | none -> true);
+}
+
+@@test
+def the_best_piece(): unit {
+    // Two words of the query weigh more than one that comes twice before them.
+    marks_as(first_hit("aa aa xx xx xx xx bb aa", "aa bb", with_length(8)), "…xx [bb] [aa]");
+    // And of equals the first.
+    marks_as(first_hit("aa xx xx xx aa", "aa", with_length(2)), "[aa]…");
+}
+
+@@test
+def only_the_words_of_the_phrase(): unit {
+    marks_as(first_hit("عقد بيع وعقد إيجار", «"عقد إيجار"», with_length(150)), "عقد بيع [وعقد] [إيجار]");
+}
+
+@@test
+def for_a_web_page(): unit {
+    match first_hit("a < b & فاتورة \"1\"", "فاتورة", with_length(150)).snippet() with
+    | some(snippet) -> { assert(snippet.html() == "a &lt; b &amp; <b>فاتورة</b> &quot;1&quot;"); }
+    | none -> { assert(false); };
+}
+
+@@test
+def the_field_that_matched(): unit {
+    let index: search_index = index_of("مراسلات", "دفع الفاتورة", true);
+    let hit: search_hit = index.search(&"فاتورة", &new_search_options()).hits()[0].clone();
+    assert(match hit.snippet() with | some(snippet) -> snippet.field() == "body" | none -> false);
+    let second: search_hit = index.search(&"مراسلات فاتورة", &new_search_options()).hits()[0].clone();
+    assert(second.places()[0].field() == "title" && second.places()[1].field() == "body");
+}
+
+@@test
+def a_text_the_index_does_not_keep(): unit {
+    let index: search_index = index_of("مراسلات", "دفع الفاتورة", false);
+    let options: search_options = new_search_options();
+    assert(length(index.search(&"فاتورة", &options).hits()[0].places()) == 0);
+    // The program gives the text itself.
+    let query: search_query = word_query(&"فاتورة");
+    match index.places_in_text(&query, &options, &"body", &"دفع الفاتورة") with
+    | ok(places) -> { stands_at(&places[0], 7, 23, match_reason.stem()); }
+    | err(_) -> { assert(false); };
+    match index.snippet_of_text(&query, &options, &"body", &"دفع الفاتورة") with
+    | ok(there) -> {
+        assert(match there with | some(snippet) -> snippet.marked(&"[", &"]") == "دفع [الفاتورة]" | none -> false);
+    }
+    | err(_) -> { assert(false); };
+    assert(!succeeds(index.places_in_text(&query, &options, &"other", &"دفع الفاتورة")));
+}

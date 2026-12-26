@@ -1,0 +1,126 @@
+// A misspelled word, the beginning of a word, and what is offered to who types. The cases of japan and dairy are those
+// of the tests of tantivy (src/query/fuzzy_query); its license is in NOTICE.
+import std.panicking;
+import std.panic.location;
+import std.slice;
+import std.string.number;
+import arabic_search;
+
+def succeeds<t>(outcome: result t, search_error): bool { return match outcome with | ok(_) -> true | err(_) -> false; }
+
+def index_of(texts: vector string): search_index {
+    let index: mutable search_index = new_search_index();
+    assert(succeeds(index.add_field("text", 1.0, true)));
+    for i in 0..length(texts) {
+        let document: mutable search_document = new_document(int_to_text(i));
+        document.add("text", texts[i].clone());
+        assert(succeeds(index.add(&document)));
+    }
+    return index;
+}
+
+@@track_caller
+def found(index: &search_index, query: search_query, tolerance: spelling_tolerance, expected: vector string, _place: source_location): unit {
+    let options: mutable search_options = new_search_options();
+    options.set_tolerance(tolerance);
+    match (*index).run_query(&query, &options) with
+    | ok(results) -> {
+        let outcome: mutable vector string = results.ids();
+        sort_texts(&mutable outcome);
+        assert(outcome == expected);
+    }
+    | err(_) -> { assert(false); };
+}
+
+@@test
+def near_words_of_tantivy(): unit {
+    let index: search_index = index_of(["japan", "korea"]);
+    let tolerance: spelling_tolerance = spelling_tolerance.none();
+    found(&index, word_query(&"japon").with_mistakes(1), tolerance, ["0"]);
+    // Two letters are missing.
+    found(&index, word_query(&"jap").with_mistakes(1), tolerance, []);
+    // Two neighbouring letters that changed places are one mistake.
+    let second: search_index = index_of(["The Diary of Muadib", "A Dairy Cow", "The Diary of a Young Girl"]);
+    found(&second, word_query(&"diary").with_mistakes(1), tolerance, ["0", "1", "2"]);
+    found(&second, word_query(&"diary"), tolerance, ["0", "2"]);
+}
+
+@@test
+def a_misspelled_word(): unit {
+    let index: search_index = index_of(["الفاتورة رقم 1024", "consignment", "عقد"]);
+    let tolerance: spelling_tolerance = spelling_tolerance.when_needed();
+    // A letter left out, and two that changed places.
+    found(&index, word_query(&"فتورة"), tolerance, ["0"]);
+    found(&index, word_query(&"فاتروة"), tolerance, ["0"]);
+    // Two mistakes in a word of eight letters or more.
+    found(&index, word_query(&"consinmnt"), tolerance, ["1"]);
+    // A word of three letters and a number: any mistake makes another of them.
+    found(&index, word_query(&"عقذ"), tolerance, []);
+    found(&index, word_query(&"1025"), tolerance, []);
+}
+
+@@test
+def when_mistakes_are_allowed(): unit {
+    // One letter apart, and both are words.
+    let index: search_index = index_of(["تقرير", "تقدير"]);
+    found(&index, word_query(&"تقربر"), spelling_tolerance.none(), []);
+    found(&index, word_query(&"تقربر"), spelling_tolerance.when_needed(), ["0"]);
+    // The word has its own matches, so there is no need.
+    found(&index, word_query(&"تقرير"), spelling_tolerance.when_needed(), ["0"]);
+    found(&index, word_query(&"تقرير"), spelling_tolerance.always(), ["0", "1"]);
+}
+
+@@test
+def prefixes_and_wildcards(): unit {
+    let index: search_index = index_of(["والفاتورة", "فواتير", "مستند INV-001", "عقد"]);
+    let tolerance: spelling_tolerance = spelling_tolerance.none();
+    // The beginning of the word after what stands before it.
+    found(&index, prefix_query(&"فات"), tolerance, ["0"]);
+    found(&index, prefix_query(&"والفات"), tolerance, ["0"]);
+    found(&index, prefix_query(&"ف"), tolerance, ["0", "1"]);
+    found(&index, wildcard_query(&"مست?د"), tolerance, ["2"]);
+    found(&index, wildcard_query(&"مست؟د"), tolerance, ["2"]);
+    found(&index, wildcard_query(&"*تير"), tolerance, ["1"]);
+    found(&index, wildcard_query(&"ع?"), tolerance, []);
+    // Two words of the text, so a phrase of two patterns.
+    found(&index, wildcard_query(&"INV-0*1"), tolerance, ["2"]);
+    found(&index, prefix_query(&"INV-0"), tolerance, ["2"]);
+    found(&index, wildcard_query(&"INV-1*"), tolerance, []);
+}
+
+@@test
+def while_the_user_types(): unit {
+    let index: search_index = index_of(["عقد إيجار مكتب", "عقد بيع"]);
+    let options: mutable search_options = new_search_options();
+    assert(index.search(&"عقد إيج", &options).total() == 0);
+    options.as_you_type(true);
+    assert(index.search(&"عقد إيج", &options).ids() == ["0"]);
+    // Only the last word may be unfinished.
+    assert(index.search(&"إيج عقد", &options).total() == 0);
+    assert(index.search(&"\"عقد إيج", &options).total() == 0);
+}
+
+@@test
+def completion(): unit {
+    let index: mutable search_index = index_of(["فاتح", "فاتورة", "والفاتورة", "فاتورة", "عقد"]);
+    // The most used first, without what stands before the word.
+    assert(index.complete(&"فات", 5) == ["فاتورة", "فاتح"]);
+    assert(index.complete(&"رقم فات", 1) == ["فاتورة"]);
+    assert(length(index.complete(&"", 5)) == 0);
+    // What no document has any more is not offered.
+    assert(index.remove(&"0"));
+    assert(index.complete(&"فات", 5) == ["فاتورة"]);
+}
+
+def proposed(text: option string): string { return match text with | some(there) -> there | none -> "-"; }
+
+@@test
+def correction(): unit {
+    let index: search_index = index_of(["فاتورة عقد إيجار"]);
+    assert(proposed(index.correct(&"فتورة إيجار")) == "فاتورة إيجار");
+    assert(proposed(index.correct(&"\"عقد أيجاز\" -فتورة")) == "\"عقد إيجار\" -فاتورة");
+    assert(proposed(index.correct(&"text:فتورة")) == "text:فاتورة");
+    // Nothing to correct, or nothing near.
+    assert(proposed(index.correct(&"فاتورة")) == "-");
+    assert(proposed(index.correct(&"مستودع")) == "-");
+}
