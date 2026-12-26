@@ -1,0 +1,78 @@
+// How a search is made. Every setting has a default a program can leave as it is.
+استورد بحث_عربي.استعلام;
+
+@@اشتق(نسخ، استنساخ، تساوي_جزئي، تساوي)
+عام تعداد تسامح_إملائي {
+    لا،
+    // Only for a word that finds nothing otherwise.
+    عند_الحاجة،
+    دائما
+}
+
+@@اشتق(استنساخ)
+عام بنية خيارات_بحث {
+    المستوى: مستوى_بحث،
+    // Whether every word must be there, or any of them.
+    الكل_مطلوب: منطقي،
+    التسامح: تسامح_إملائي،
+    إهمال_الوقف: منطقي،
+    آخرها_بادئة: منطقي،
+    المتجاوز: عدد،
+    الحد: عدد،
+    طول_المقتطف: عدد،
+    بالمواضع: منطقي،
+    ك1: ع64،
+    ب: ع64
+}
+
+// By stem, every word required, misspelled words looked for when nothing else is found, stop words left out, the first
+// ten results, a snippet of 150 characters (that of tantivy, `src/snippet`), k1 = 1.2 and b = 0.75 (those of Lucene's
+// `BM25Similarity`, line 116).
+عام عرف خيارات_بحث_معتادة مرادف new_search_options(): خيارات_بحث {
+    أرجع {
+        المستوى: مستوى_بحث.جذع()،
+        الكل_مطلوب: صواب،
+        التسامح: تسامح_إملائي.عند_الحاجة()،
+        إهمال_الوقف: صواب،
+        آخرها_بادئة: خطأ،
+        المتجاوز: 0،
+        الحد: 10،
+        طول_المقتطف: 150،
+        بالمواضع: صواب،
+        ك1: 1.2،
+        ب: 0.75
+    };
+}
+
+عرف بلا_سالب(العدد: عدد): عدد { أرجع إذا (العدد < 0) { 0 } وإلا { العدد }; }
+
+نفذ خيارات_بحث {
+    عام عرف اضبط_المستوى مرادف set_level(هذا: &متغير الذات، المستوى: مستوى_بحث): فراغ { هذا.المستوى := المستوى; }
+    // Whether a document must have every word of the query, where the query does not say.
+    عام عرف اطلب_الكل مرادف require_all_words(هذا: &متغير الذات، الكل: منطقي): فراغ { هذا.الكل_مطلوب := الكل; }
+    عام عرف اضبط_التسامح مرادف set_tolerance(هذا: &متغير الذات، التسامح: تسامح_إملائي): فراغ { هذا.التسامح := التسامح; }
+    عام عرف أهمل_الوقف مرادف ignore_stop_words(هذا: &متغير الذات، الإهمال: منطقي): فراغ { هذا.إهمال_الوقف := الإهمال; }
+    // Search while the user types: the last word may be the beginning of a longer one.
+    عام عرف أثناء_الكتابة مرادف as_you_type(هذا: &متغير الذات، الأثناء: منطقي): فراغ { هذا.آخرها_بادئة := الأثناء; }
+    // The results after the first المتجاوز, no more than الحد. A number below zero is zero, here and for the snippet.
+    عام عرف اضبط_الصفحة مرادف set_page(هذا: &متغير الذات، المتجاوز: عدد، الحد: عدد): فراغ {
+        هذا.المتجاوز := بلا_سالب(المتجاوز);
+        هذا.الحد := بلا_سالب(الحد);
+    }
+    // In characters; zero for no snippet.
+    عام عرف اضبط_طول_المقتطف مرادف set_snippet_length(هذا: &متغير الذات، الطول: عدد): فراغ { هذا.طول_المقتطف := بلا_سالب(الطول); }
+    // Without the matched places a page of results costs less.
+    عام عرف اذكر_المواضع مرادف report_places(هذا: &متغير الذات، المواضع: منطقي): فراغ { هذا.بالمواضع := المواضع; }
+    // k1 is how much a repeated word still adds, b how much a long text is held against it. Below zero they are zero,
+    // and b is at most one.
+    عام عرف اضبط_الترتيب مرادف set_ranking(هذا: &متغير الذات، ك1: ع64، ب: ع64): فراغ {
+        هذا.ك1 := إذا (ك1 > 0.0) { ك1 } وإلا { 0.0 };
+        هذا.ب := إذا (ب > 1.0) { 1.0 } وإلا إذا (ب > 0.0) { ب } وإلا { 0.0 };
+    }
+}
+
+عام مرادف spelling_tolerance = تسامح_إملائي;
+عام مرادف spelling_tolerance.none = تسامح_إملائي.لا;
+عام مرادف spelling_tolerance.when_needed = تسامح_إملائي.عند_الحاجة;
+عام مرادف spelling_tolerance.always = تسامح_إملائي.دائما;
+عام مرادف search_options = خيارات_بحث;

@@ -1,0 +1,17 @@
+[package]
+name = "arabic_search"
+version = "0.1.2"
+description = "Full-text search that knows Arabic words: their stems, roots and broken plurals"
+license = "MIT"
+repository = "https://github.com/supax0/arabic_search"
+
+[package.names]
+ar = "بحث_عربي"
+
+[dependencies]
+arabic = "0.1.2"
+checksum = "0.1.2"
+unicode_normalization = "0.1.2"
+
+[lib]
+path = "src/arabic_search.sn"
